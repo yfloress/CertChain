@@ -7,9 +7,8 @@ pub enum Outcome {
     Authentic { issuer: String, timestamp: u64 },
     Revoked { reason: String, timestamp: u64 },
     NotFound,
-    UnauthorizedIssuer,
-    InvalidSignature,
     InvalidProof,
+    InvalidChain,
 }
 
 pub fn verify_certificate(
