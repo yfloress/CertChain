@@ -51,7 +51,14 @@ impl InclusionProof {
 
     /// Tree size and root come from a trusted header, never from the proof.
     pub fn verify(&self, header: &BlockHeader) -> bool {
-        todo!()
+        header.height == self.block_height
+            && merkle::verify_inclusion(
+                &leaf(&self.transaction),
+                self.leaf_index,
+                header.num_tx,
+                &self.path,
+                &header.merkle_root,
+            )
     }
 }
 
@@ -91,6 +98,20 @@ mod tests {
         chain
     }
 
+    fn header(chain: &ValidatedChain, height: u64) -> &BlockHeader {
+        &chain.as_chain().blocks[height as usize - 1].header
+    }
+
+    #[test]
+    fn builds_and_verifies_every_certificate() {
+        let chain = chain();
+        for n in 1..=8 {
+            let proof = InclusionProof::build(&chain, &cert(n)).unwrap();
+            assert!(proof.proves_emission_of(&cert(n)), "n = {n}");
+            assert!(proof.verify(header(&chain, proof.block_height)), "n = {n}");
+        }
+    }
+
     #[test]
     fn unknown_certificate_has_no_proof() {
         assert!(InclusionProof::build(&chain(), &cert(99)).is_err());
@@ -101,6 +122,50 @@ mod tests {
         let proof = InclusionProof::build(&chain(), &cert(5)).unwrap();
         assert!(proof.proves_emission_of(&cert(5)));
         assert!(!proof.proves_emission_of(&cert(6)));
+    }
+
+    #[test]
+    fn swapped_transaction_fails() {
+        let chain = chain();
+        let mut proof = InclusionProof::build(&chain, &cert(5)).unwrap();
+        proof.transaction = Transaction::emission(&key(), cert(42), 20);
+        assert!(!proof.verify(header(&chain, 2)));
+    }
+
+    #[test]
+    fn altered_proof_fails() {
+        let chain = chain();
+        let good = InclusionProof::build(&chain, &cert(5)).unwrap();
+        let header = header(&chain, 2);
+
+        let mut proof = good.clone();
+        proof.path[0].0[0] ^= 1;
+        assert!(!proof.verify(header));
+
+        let mut proof = good.clone();
+        proof.leaf_index += 1;
+        assert!(!proof.verify(header));
+
+        let mut proof = good;
+        proof.block_height = 1;
+        assert!(!proof.verify(header));
+    }
+
+    #[test]
+    fn size_and_root_come_from_the_header() {
+        let chain = chain();
+        // Certificate 8 is the last leaf of block 2, so the size shapes its path.
+        let proof = InclusionProof::build(&chain, &cert(8)).unwrap();
+        let trusted = header(&chain, 2);
+        assert!(proof.verify(trusted));
+
+        let mut header = trusted.clone();
+        header.num_tx += 1;
+        assert!(!proof.verify(&header));
+
+        let mut header = trusted.clone();
+        header.merkle_root.0[0] ^= 1;
+        assert!(!proof.verify(&header));
     }
 
     #[test]
