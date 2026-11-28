@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
 
-use crate::Result;
 use crate::crypto::{self, KeyPair};
 use crate::encoding::{Encoder, TAG_BLOCK_HASH, TAG_BLOCK_SIGNATURE};
+use crate::merkle;
 use crate::transaction::Transaction;
 use crate::types::{Digest, PublicKey, Signature};
+use crate::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,12 +56,35 @@ impl Block {
         timestamp: u64,
         transactions: Vec<Transaction>,
     ) -> Result<Self> {
-        todo!()
+        if transactions.is_empty() {
+            return Err(Error::Invalid("empty block".into()));
+        }
+        let header = BlockHeader {
+            height,
+            prev_hash,
+            merkle_root: merkle_root(&transactions),
+            num_tx: transactions.len() as u64,
+            timestamp,
+            validator: key.public_key(),
+        };
+        Ok(Self {
+            signature: key.sign(&header.signing_bytes()),
+            header,
+            transactions,
+        })
     }
 
     pub fn compute_merkle_root(&self) -> Digest {
-        todo!()
+        merkle_root(&self.transactions)
     }
+}
+
+fn merkle_root(transactions: &[Transaction]) -> Digest {
+    let leaves: Vec<_> = transactions
+        .iter()
+        .map(|tx| merkle::leaf_hash(&tx.canonical_bytes()))
+        .collect();
+    merkle::root(&leaves)
 }
 
 #[cfg(test)]
@@ -100,6 +124,57 @@ mod tests {
             "3333333333333333333333333333333333333333333333333333333333333333",
         );
         assert_eq!(hex::encode(header().signing_bytes()), expected);
+    }
+
+    #[test]
+    fn seal_builds_a_signed_block() {
+        let key = KeyPair::from_secret_bytes(&[5; 32]);
+        let txs = vec![
+            Transaction::emission(&key, Digest([1; 32]), 10),
+            Transaction::emission(&key, Digest([2; 32]), 11),
+        ];
+        let block = Block::seal(&key, 3, Digest([9; 32]), 20, txs.clone()).unwrap();
+        let leaves: Vec<_> = txs
+            .iter()
+            .map(|tx| merkle::leaf_hash(&tx.canonical_bytes()))
+            .collect();
+        let expected = BlockHeader {
+            height: 3,
+            prev_hash: Digest([9; 32]),
+            merkle_root: merkle::root(&leaves),
+            num_tx: 2,
+            timestamp: 20,
+            validator: key.public_key(),
+        };
+        assert_eq!(block.header, expected);
+        assert_eq!(block.transactions, txs);
+        assert_eq!(block.compute_merkle_root(), block.header.merkle_root);
+        let signing_bytes = block.header.signing_bytes();
+        assert!(crypto::verify(&key.public_key(), &signing_bytes, &block.signature).is_ok());
+    }
+
+    #[test]
+    fn seal_rejects_empty_block() {
+        let key = KeyPair::from_secret_bytes(&[5; 32]);
+        assert!(Block::seal(&key, 1, Digest([0; 32]), 0, vec![]).is_err());
+    }
+
+    #[test]
+    fn merkle_root_depends_on_order_and_content() {
+        let key = KeyPair::from_secret_bytes(&[5; 32]);
+        let a = Transaction::emission(&key, Digest([1; 32]), 10);
+        let b = Transaction::emission(&key, Digest([2; 32]), 10);
+        let root = |txs: Vec<Transaction>| {
+            Block::seal(&key, 1, Digest([0; 32]), 0, txs)
+                .unwrap()
+                .header
+                .merkle_root
+        };
+        assert_ne!(
+            root(vec![a.clone(), b.clone()]),
+            root(vec![b.clone(), a.clone()])
+        );
+        assert_ne!(root(vec![a.clone()]), root(vec![b]));
     }
 
     #[test]

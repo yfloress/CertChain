@@ -297,7 +297,23 @@ impl ValidatedChain {
         timestamp: u64,
         transactions: Vec<Transaction>,
     ) -> Result<()> {
-        todo!()
+        let chain = &self.0;
+        let (height, prev_hash) = match chain.blocks.last() {
+            Some(last) => (last.header.height + 1, last.header.hash()),
+            None => (1, chain.genesis.hash()),
+        };
+        let block = Block::seal(key, height, prev_hash, timestamp, transactions)?;
+        // Validate on a copy so a rejected block leaves the chain untouched.
+        let mut candidate = chain.clone();
+        candidate.blocks.push(block);
+        let report = candidate.report();
+        if let Some(errors) = report.blocks.last().map(|b| &b.errors)
+            && !errors.is_empty()
+        {
+            return Err(Error::Invalid(format!("block rejected: {errors:?}")));
+        }
+        self.0 = candidate;
+        Ok(())
     }
 }
 
@@ -533,6 +549,191 @@ mod tests {
         assert_eq!(chain.find_revocation(&CERT).unwrap().1.reason, "error");
         assert!(chain.find_emission(&Digest([8; 32])).is_none());
         assert!(chain.find_revocation(&Digest([8; 32])).is_none());
+    }
+
+    // Chains with real keys, sealed through the public API.
+
+    fn issuer_key() -> KeyPair {
+        KeyPair::from_secret_bytes(&[11; 32])
+    }
+
+    fn real_genesis() -> Genesis {
+        Genesis {
+            timestamp: 1000,
+            issuers: vec![authority("U", issuer_key().public_key())],
+            validators: vec![authority("V", validator_key().public_key())],
+        }
+    }
+
+    fn emit(seed: u8) -> Transaction {
+        Transaction::emission(&issuer_key(), Digest([seed; 32]), 1000)
+    }
+
+    /// Three blocks: two emissions, one more, then a revocation.
+    fn sealed_chain() -> Chain {
+        let mut chain = Chain::new(real_genesis()).validate().unwrap();
+        let revoke = Transaction::revocation(&issuer_key(), Digest([1; 32]), 1002, "x".into());
+        let blocks = [vec![emit(1), emit(2)], vec![emit(3)], vec![revoke]];
+        for (timestamp, txs) in (1000..).zip(blocks) {
+            chain.seal_block(&validator_key(), timestamp, txs).unwrap();
+        }
+        chain.as_chain().clone()
+    }
+
+    fn errors(chain: &Chain) -> Vec<Vec<BlockError>> {
+        chain
+            .report()
+            .blocks
+            .into_iter()
+            .map(|b| b.errors)
+            .collect()
+    }
+
+    #[test]
+    fn sealed_chain_is_valid() {
+        let chain = sealed_chain().validate().unwrap();
+        assert_eq!(chain.as_chain().blocks.len(), 3);
+        assert_eq!(
+            chain
+                .find_emission(&Digest([3; 32]))
+                .unwrap()
+                .0
+                .header
+                .height,
+            2
+        );
+        assert_eq!(
+            chain
+                .find_revocation(&Digest([1; 32]))
+                .unwrap()
+                .0
+                .header
+                .height,
+            3
+        );
+    }
+
+    #[test]
+    fn detects_edited_transaction() {
+        let mut chain = sealed_chain();
+        let Transaction::Emission(tx) = &mut chain.blocks[0].transactions[1] else {
+            unreachable!()
+        };
+        tx.timestamp += 1;
+        assert_eq!(
+            errors(&chain),
+            [
+                vec![
+                    BlockError::MerkleRootMismatch,
+                    BlockError::InvalidTxSignature { tx_index: 1 }
+                ],
+                vec![],
+                vec![]
+            ]
+        );
+    }
+
+    #[test]
+    fn detects_recomputed_merkle_root() {
+        let mut chain = sealed_chain();
+        chain.blocks[0].transactions[1] = emit(9);
+        chain.blocks[0].header.merkle_root = chain.blocks[0].compute_merkle_root();
+        assert_eq!(
+            errors(&chain),
+            [
+                vec![BlockError::InvalidBlockSignature],
+                vec![BlockError::PrevHashMismatch],
+                vec![]
+            ]
+        );
+    }
+
+    #[test]
+    fn detects_block_resigned_by_intruder() {
+        let mut chain = sealed_chain();
+        let intruder = KeyPair::from_secret_bytes(&[8; 32]);
+        let old = &chain.blocks[1].header;
+        chain.blocks[1] =
+            Block::seal(&intruder, 2, old.prev_hash, old.timestamp, vec![emit(9)]).unwrap();
+        assert_eq!(
+            errors(&chain),
+            [
+                vec![],
+                vec![BlockError::UnauthorizedValidator],
+                vec![BlockError::PrevHashMismatch]
+            ]
+        );
+    }
+
+    #[test]
+    fn detects_removed_block() {
+        let mut chain = sealed_chain();
+        chain.blocks.remove(1);
+        assert_eq!(
+            errors(&chain),
+            [
+                vec![],
+                vec![BlockError::WrongHeight, BlockError::PrevHashMismatch,],
+            ]
+        );
+    }
+
+    #[test]
+    fn seal_block_rejects_and_keeps_chain() {
+        let mut chain = sealed_chain().validate().unwrap();
+        let before = chain.as_chain().clone();
+        let intruder = KeyPair::from_secret_bytes(&[8; 32]);
+        let stranger = Transaction::emission(&intruder, Digest([9; 32]), 1000);
+        let cases = [
+            (validator_key(), 1003, vec![emit(1)]),
+            (validator_key(), 1003, vec![emit(9), emit(9)]),
+            (validator_key(), 1003, vec![stranger]),
+            (validator_key(), 1001, vec![emit(9)]),
+            (validator_key(), 1003, vec![]),
+            (intruder, 1003, vec![emit(9)]),
+        ];
+        for (key, timestamp, txs) in cases {
+            assert!(chain.seal_block(&key, timestamp, txs).is_err());
+            assert_eq!(chain.as_chain(), &before);
+        }
+        chain
+            .seal_block(&validator_key(), 1003, vec![emit(9)])
+            .unwrap();
+        assert_eq!(chain.as_chain().blocks.len(), 4);
+    }
+
+    #[test]
+    fn check_transaction_accepts_signed() {
+        let chain = sealed_chain().validate().unwrap();
+        assert!(chain.check_transaction(&[], &emit(9)).is_ok());
+        let mut forged = emit(9);
+        let Transaction::Emission(tx) = &mut forged else {
+            unreachable!()
+        };
+        tx.timestamp += 1;
+        assert!(matches!(
+            chain.check_transaction(&[], &forged),
+            Err(Error::InvalidSignature)
+        ));
+    }
+
+    #[test]
+    fn rejects_emission_signature_reused_as_revocation() {
+        let chain = sealed_chain().validate().unwrap();
+        let Transaction::Emission(emission) = emit(2) else {
+            unreachable!()
+        };
+        let reused = Transaction::Revocation(Revocation {
+            cert_hash: emission.cert_hash,
+            issuer: emission.issuer,
+            timestamp: emission.timestamp,
+            reason: String::new(),
+            signature: emission.signature,
+        });
+        assert!(matches!(
+            chain.check_transaction(&[], &reused),
+            Err(Error::InvalidSignature)
+        ));
     }
 
     #[test]

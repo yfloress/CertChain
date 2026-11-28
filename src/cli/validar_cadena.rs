@@ -19,7 +19,7 @@ pub fn run(_args: Args, storage: &Storage) -> Result<ExitCode> {
     })
 }
 
-fn render(report: &ValidationReport) -> String {
+pub fn render(report: &ValidationReport) -> String {
     let mut lines = Vec::new();
     for block in &report.blocks {
         if block.errors.is_empty() {
