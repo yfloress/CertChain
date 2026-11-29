@@ -1,6 +1,3 @@
-// Scaffold only: remove once every `todo!()` is implemented.
-#![allow(unused_variables, dead_code)]
-
 mod cli;
 
 use std::process::ExitCode;
